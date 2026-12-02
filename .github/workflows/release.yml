@@ -1,0 +1,39 @@
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build static binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          for arch in arm arm64; do
+            GOOS=linux GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+              -o dist/techo5-vasspick-$arch .
+          done
+          (cd dist && sha256sum techo5-vasspick-* > SHA256SUMS)
+      - name: attest the build
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/techo5-vasspick-*
+      - name: publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/techo5-vasspick-arm
+            dist/techo5-vasspick-arm64
+            dist/SHA256SUMS
+            addon.json

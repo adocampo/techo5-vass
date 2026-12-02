@@ -1,0 +1,18 @@
+name: check
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./... && go build ./...
+      - name: check addon.json as a device does
+        run: |
+          git clone --depth 1 https://github.com/HuskerMinion/techo5 /tmp/techo5
+          cd /tmp/techo5/echod
+          go run ./cmd/mkcatalog -manifest "$GITHUB_WORKSPACE/addon.json"

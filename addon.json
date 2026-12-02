@@ -1,0 +1,40 @@
+{
+  "id": "techo5-vasspick",
+  "version": "0.1.0",
+  "command": ["techo5-vasspick"],
+  "ports": [],
+  "root": false,
+  "memory_mb": 25,
+  "api": 1,
+  "capabilities": ["commands", "settings", "screen", "media", "keepawake"],
+  "commands": [
+    {
+      "name": "pick",
+      "args": {
+        "query": {"type": "string", "max": 512, "required": true}
+      }
+    },
+    {
+      "name": "channels",
+      "args": {
+        "word": {"type": "string", "max": 64},
+        "now": {"type": "bool"}
+      }
+    },
+    {
+      "name": "cont",
+      "args": {
+        "title": {"type": "string", "max": 128},
+        "kind": {"type": "string", "max": 16}
+      }
+    }
+  ],
+  "settings": {
+    "fields": [
+      {"key": "address", "label": "vass server address", "type": "string", "max": 200},
+      {"key": "token", "label": "vass API token", "type": "secret"},
+      {"key": "player", "label": "Player number on the server", "type": "number", "min": 1, "max": 99, "step": 1}
+    ],
+    "test": true
+  }
+}
