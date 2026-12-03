@@ -1,0 +1,422 @@
+// Package vass is the add-on's client of a vass server: its media search,
+// its channel list with the guide's now, its continue-watching row, the
+// poster proxy, and the play call a tap answers with. It is the firmware
+// picker's va.go, ported: the protocol did not change, only who calls it.
+package vass
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// What one call to the server may take, and what a poster may cost. The
+// search is waited for because the voice waits behind it; posters fill the
+// list in as they come and nothing waits on one.
+const (
+	SearchWait = 15 * time.Second
+	posterWait = 12 * time.Second
+	playWait   = 12 * time.Second
+
+	// MaxPosterBytes bounds a poster's file. Plex's full posters are under
+	// a megabyte; eight is far past anything a media server sends.
+	MaxPosterBytes = 8 << 20
+)
+
+// Server is one vass server: its address, its token, and the player this
+// device is there.
+type Server struct {
+	URL      string // trimmed, with no trailing slash
+	Token    string
+	PlayerID int
+}
+
+// Ok is whether the three settings are there in some usable form.
+func (s Server) Ok() bool {
+	return s.URL != "" && s.Token != "" && s.PlayerID > 0
+}
+
+var (
+	ErrNoServer = fmt.Errorf("vass is not set up on this device")
+	errNotHTTP  = fmt.Errorf("the vass address is not an http or https address")
+)
+
+var client = &http.Client{Timeout: 20 * time.Second}
+
+// rawItem is one search result as the server sends it. Only what the list and
+// the play call need are read; year is kept loose because a library that
+// stores it as words and one that stores it as a number both answer the same
+// search, and an item with no ratingKey or library is something the server
+// found but cannot play — an airing on live TV — and is dropped.
+type rawItem struct {
+	RatingKey       string          `json:"ratingKey"`
+	Title           string          `json:"title"`
+	Year            json.RawMessage `json:"year"`
+	Kind            string          `json:"kind"`
+	LibraryID       int             `json:"library_id"`
+	Thumb           string          `json:"thumb"`
+	GrandparentTtle string          `json:"grandparentTitle"`
+	ParentTitle     string          `json:"parentTitle"`
+	Index           int             `json:"index"`
+	ParentIndex     int             `json:"parentIndex"`
+
+	// The channel fields are for the TV list: a channel is played by its
+	// source and its id there, not by a ratingKey.
+	Number    int `json:"number"`
+	SrcID     int `json:"src_id"`
+	ChannelID int `json:"channel_id"`
+	LogoID    int `json:"logo_id"`
+}
+
+// Item is one result as the scene is drawn from it: enough to dress a row and
+// to name the target back to the server when it is tapped.
+type Item struct {
+	Kind      string // movie, show, episode, or channel, as the server says it
+	Title     string
+	Year      string
+	Show      string // the series' name, for an episode
+	Season    int
+	Episode   int
+	LibraryID int
+	RatingKey string
+
+	// Start is where a continue-watching row was left off, in seconds;
+	// Duration is how long the whole thing is, so the row can show how far
+	// it got. Cont marks the row as one of those.
+	Start    int
+	Duration int
+	Cont     bool
+
+	// For a channel: its number on the remote, and where to ask for it. Now
+	// is what the guide says is on at this moment, with the hours beside it.
+	Number    int
+	SrcID     int
+	ChannelID int
+	LogoID    int
+	Now       string
+	NowSub    string
+	NowStart  int64
+	NowEnd    int64
+
+	// Thumb is the poster's path on the server, empty for a result with no
+	// picture.
+	Thumb string
+}
+
+// PlayTarget is what a tap sends back: the server's kind of provider, the
+// library and the record. A channel names its source and its id instead.
+type PlayTarget struct {
+	Kind      string `json:"kind"`
+	LibraryID int    `json:"lib_id,omitempty"`
+	RatingKey string `json:"rating_key,omitempty"`
+	SrcID     int    `json:"src_id,omitempty"`
+	ChannelID int    `json:"channel_id,omitempty"`
+}
+
+func (it Item) Target() PlayTarget {
+	if it.Kind == "channel" {
+		// The server's name for a live channel target is darr, after the
+		// source it streams from; the row's kind is what the list calls it.
+		return PlayTarget{Kind: "darr", SrcID: it.SrcID, ChannelID: it.ChannelID}
+	}
+	return PlayTarget{Kind: "plex", LibraryID: it.LibraryID, RatingKey: it.RatingKey}
+}
+
+// Search asks the server for q and returns what can be played, in the order
+// it answers.
+func (s Server) Search(q string) ([]Item, error) {
+	u := s.URL + "/api/search?q=" + url.QueryEscape(q)
+	body, err := s.fetch(u, SearchWait, "search")
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		Items []rawItem `json:"items"`
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return nil, fmt.Errorf("the search answer is not what it should be: %w", err)
+	}
+	var out []Item
+	seen := map[string]bool{}
+	for _, r := range reply.Items {
+		if r.RatingKey == "" || r.LibraryID == 0 || r.Title == "" {
+			continue // the server found it but cannot play it: an airing, a placeholder
+		}
+		if seen[r.RatingKey] {
+			// The same thing in two libraries of one server is not two
+			// choices: the first answer is the one the server ranked higher.
+			continue
+		}
+		seen[r.RatingKey] = true
+		out = append(out, Item{
+			Kind: r.Kind, Title: r.Title, Year: YearText(r.Year), Show: r.GrandparentTtle,
+			Season: r.ParentIndex, Episode: r.Index, LibraryID: r.LibraryID, RatingKey: r.RatingKey,
+			Thumb: r.Thumb,
+		})
+	}
+	return out, nil
+}
+
+// SearchTV asks the server for the channel list and folds in the guide's
+// «now» for each channel, so a row can say what it is giving right now. The
+// guide is one cheap call per source; when it does not answer the list still
+// goes up, just without the line.
+func (s Server) SearchTV(q string) ([]Item, error) {
+	u := s.URL + "/api/tv/channels?q=" + url.QueryEscape(q)
+	body, err := s.fetch(u, SearchWait, "channels")
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		Items []rawItem `json:"items"`
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return nil, fmt.Errorf("the channel answer is not what it should be: %w", err)
+	}
+
+	type prog struct {
+		Title    string `json:"title"`
+		SubTitle string `json:"sub_title"`
+		Start    string `json:"start"`
+		End      string `json:"end"`
+	}
+	type slot struct {
+		Now *prog `json:"now"`
+	}
+	now := map[[2]int]prog{}
+	asked := map[int]bool{}
+	for _, r := range reply.Items {
+		if r.SrcID != 0 && r.ChannelID != 0 && !asked[r.SrcID] {
+			asked[r.SrcID] = true
+			guide, err := s.fetch(fmt.Sprintf("%s/api/darr/%d/epg", s.URL, r.SrcID), SearchWait, "guide")
+			if err != nil {
+				continue // the guide is quiet; the list goes up without it
+			}
+			var g struct {
+				Channels map[string]slot `json:"channels"`
+			}
+			if json.Unmarshal(guide, &g) != nil {
+				continue
+			}
+			for cid, sl := range g.Channels {
+				id, e := strconv.Atoi(cid)
+				if e == nil && sl.Now != nil && sl.Now.Title != "" {
+					now[[2]int{r.SrcID, id}] = *sl.Now
+				}
+			}
+		}
+	}
+
+	var out []Item
+	seen := map[[2]int]bool{}
+	for _, r := range reply.Items {
+		if r.Title == "" || r.SrcID == 0 || r.ChannelID == 0 {
+			continue
+		}
+		k := [2]int{r.SrcID, r.ChannelID}
+		if seen[k] {
+			continue // one channel, one row, however the server listed it
+		}
+		seen[k] = true
+		out = append(out, Item{Kind: "channel", Title: r.Title, Number: r.Number,
+			SrcID: r.SrcID, ChannelID: r.ChannelID, LogoID: r.LogoID,
+			Now: now[k].Title, NowSub: now[k].SubTitle,
+			NowStart: epoch(now[k].Start), NowEnd: epoch(now[k].End)})
+	}
+	return out, nil
+}
+
+// SearchContinue asks the server for its «continue watching» row: everything
+// left half watched, newest first. Each row plays on from where it was left,
+// which is why the position travels with it.
+func (s Server) SearchContinue() ([]Item, error) {
+	body, err := s.fetch(s.URL+"/api/watch/resume", SearchWait, "continue")
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		Items []struct {
+			Kind      string `json:"kind"`
+			Title     string `json:"title"`
+			Year      string `json:"year"`
+			Show      string `json:"show"`
+			Season    *int   `json:"season"`
+			Ep        *int   `json:"ep"`
+			LibID     *int   `json:"lib_id"`
+			RatingKey string `json:"rating_key"`
+			Thumb     string `json:"thumb"`
+			Position  int    `json:"position"`
+			Duration  int    `json:"duration"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return nil, fmt.Errorf("the continue answer is not what it should be: %w", err)
+	}
+	var out []Item
+	for _, r := range reply.Items {
+		if r.RatingKey == "" || r.LibID == nil || r.Title == "" {
+			continue // the server remembers it but this screen cannot play it
+		}
+		it := Item{Kind: r.Kind, Title: r.Title, Year: r.Year, Show: r.Show,
+			LibraryID: *r.LibID, RatingKey: r.RatingKey, Thumb: r.Thumb,
+			Start: r.Position, Duration: r.Duration, Cont: true}
+		if r.Season != nil {
+			it.Season = *r.Season
+		}
+		if r.Ep != nil {
+			it.Episode = *r.Ep
+		}
+		out = append(out, it)
+	}
+	return out, nil
+}
+
+// Progress is how far the row has run: where a continue-watching row was
+// left, or where an airing program stands between its hours on the guide.
+// false when the row has no clock to run against.
+func (it Item) Progress() (float64, bool) {
+	var frac float64
+	switch {
+	case it.Cont && it.Duration > 0:
+		frac = float64(it.Start) / float64(it.Duration)
+	case it.NowStart > 0 && it.NowEnd > it.NowStart:
+		frac = float64(time.Now().Unix()-it.NowStart) / float64(it.NowEnd-it.NowStart)
+	default:
+		return 0, false
+	}
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	return frac, true
+}
+
+// epoch reads one of the guide's ISO instants; zero when it says nothing.
+func epoch(iso string) int64 {
+	t, err := time.Parse(time.RFC3339, iso)
+	if err != nil {
+		return 0
+	}
+	return t.Unix()
+}
+
+// YearText is a year as the library stored it: a number in some, words in
+// others, and nothing in most episodes.
+func YearText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var n float64
+	if json.Unmarshal(raw, &n) == nil {
+		return strconv.Itoa(int(n))
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+// Poster fetches one picture through the server's proxy, which holds the
+// media server's own secret: the token here is the only thing that leaves
+// the device.
+func (s Server) Poster(libraryID int, path string) ([]byte, error) {
+	u := fmt.Sprintf("%s/api/plex/image/%d?path=%s", s.URL, libraryID, url.QueryEscape(path))
+	return s.fetch(u, posterWait, "poster")
+}
+
+// Logo fetches a channel's picture through the server's Dispatcharr proxy.
+func (s Server) Logo(srcID, logoID int) ([]byte, error) {
+	u := fmt.Sprintf("%s/api/darr/%d/logo/%d", s.URL, srcID, logoID)
+	return s.fetch(u, posterWait, "logo")
+}
+
+// Play tells the server a row was tapped: it resolves the stream for this
+// device and sends it through the ordinary video path, which is not this
+// package's business. Start is where to begin playing — zero for a fresh
+// pick, the saved position for a continue-watching row.
+func (s Server) Play(t PlayTarget, start int) error {
+	body, err := json.Marshal(map[string]any{"player_id": s.PlayerID, "target": t, "start": start})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), playWait)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL+"/api/play", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("the server could not be reached: %w", err)
+	}
+	defer resp.Body.Close()
+	reply, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("the server said no to playing it: %s", reason(reply, resp.Status))
+	}
+	return nil
+}
+
+// fetch gets one address with the bearer on it, bounded by wait and by size.
+func (s Server) fetch(u string, wait time.Duration, what string) ([]byte, error) {
+	if !strings.HasPrefix(s.URL, "http://") && !strings.HasPrefix(s.URL, "https://") {
+		return nil, errNotHTTP
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.Token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("the server could not be reached: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxPosterBytes))
+	if err != nil {
+		return nil, fmt.Errorf("the %s answer came apart: %w", what, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("the server said %s to the %s", reason(body, resp.Status), what)
+	}
+	return body, nil
+}
+
+// reason is what an error answer says: its own words when it has any, the
+// status when it does not.
+func reason(body []byte, status string) string {
+	var j struct {
+		Detail string `json:"detail"`
+		Error  string `json:"error"`
+	}
+	if json.Unmarshal(body, &j) == nil {
+		if j.Detail != "" {
+			return clip(j.Detail, 120)
+		}
+		if j.Error != "" {
+			return clip(j.Error, 120)
+		}
+	}
+	return status
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}

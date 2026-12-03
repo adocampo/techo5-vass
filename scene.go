@@ -1,0 +1,162 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
+
+	"github.com/adocampo/techo5-vasspick/internal/vass"
+)
+
+// The four lists the picker draws. What changes between them is the data and
+// the two lines of each row, never the drawing: image left, words right, a
+// progress bar when there is a clock to run against.
+const (
+	modeSearch = "search"
+	modeTV     = "tv"
+	modeTVNow  = "tvnow"
+	modeCont   = "cont"
+)
+
+// words are the few strings the add-on draws, in the languages it knows;
+// every other screen reads English. The device says its language in hello.
+var words = map[string]map[string]string{
+	"en": {"searching": "Searching…", "tv": "TV", "tvnow": "Now on TV", "cont": "Continue watching",
+		"cantstart": "That could not be started. Another row can still be tapped.",
+		"empty":    "The server found nothing to choose.",
+		"noserver": "vass is not set up on this device."},
+	"es": {"searching": "Buscando…", "tv": "TV", "tvnow": "Ahora en la tele", "cont": "Seguir viendo",
+		"cantstart": "Eso no ha podido empezar. Aún se puede tocar otra fila.",
+		"empty":    "El servidor no encontró nada para elegir.",
+		"noserver": "vass no está configurado en este dispositivo."},
+	"ca": {"searching": "Cercant…", "tv": "TV", "tvnow": "Ara a la tele", "cont": "Seguir veient",
+		"cantstart": "Allò no s'ha pogut començar. Encara es pot tocar una altra fila.",
+		"empty":    "El servidor no va trobar res per triar.",
+		"noserver": "vass no està configurat en aquest dispositiu."},
+}
+
+func word(lang, key string) string {
+	if m, ok := words[lang]; ok {
+		if s, ok := m[key]; ok {
+			return s
+		}
+	}
+	return words["en"][key]
+}
+
+// searchingScene is the page while the server thinks. It goes up at once,
+// within the five seconds a command leaves to open the screen: a slow server
+// must not cost the list its right to the screen.
+func searchingScene(disp, lang string) addonapi.Block {
+	return addonapi.Block{Type: addonapi.BlockColumn, Spacing: "small", Children: []addonapi.Block{
+		{Type: addonapi.BlockText, ID: "note", Text: disp, Size: "title", MaxLines: 1},
+		{Type: addonapi.BlockText, Text: word(lang, "searching"), Size: "small"},
+	}}
+}
+
+// listScene is the list itself. The header keeps the id "note" so a refused
+// tap can say so in its place: a patch needs an id that is there.
+func listScene(disp string, items []vass.Item, mode string) addonapi.Block {
+	rows := make([]addonapi.Block, 0, len(items))
+	for i, it := range items {
+		rows = append(rows, rowBlock(i, it, mode))
+	}
+	return addonapi.Block{Type: addonapi.BlockColumn, Spacing: "small", Children: []addonapi.Block{
+		{Type: addonapi.BlockText, ID: "note", Text: disp, Size: "title", MaxLines: 1},
+		{Type: addonapi.BlockList, Sections: []addonapi.Section{{Items: rows}}},
+	}}
+}
+
+// plainScene is the page for a list that found nothing, or a fault worth the
+// whole screen: the header says it all.
+func plainScene(disp string) addonapi.Block {
+	return addonapi.Block{Type: addonapi.BlockColumn, Spacing: "small", Children: []addonapi.Block{
+		{Type: addonapi.BlockText, ID: "note", Text: disp, Size: "title", MaxLines: 3},
+	}}
+}
+
+// rowBlock dresses one row: the picture by the name the poster will be put
+// under (its place stays empty until it is), the two lines, and the bar when
+// the row has a clock to run against. The whole row is tapped as itself.
+func rowBlock(i int, it vass.Item, mode string) addonapi.Block {
+	lines := []addonapi.Block{
+		{Type: addonapi.BlockText, Text: titleLine(it, mode), Bold: true, MaxLines: 1},
+		{Type: addonapi.BlockText, Text: detailLine(it, mode), Size: "small", MaxLines: 2},
+	}
+	if frac, ok := it.Progress(); ok {
+		v := frac
+		lines = append(lines, addonapi.Block{Type: addonapi.BlockProgress, Value: &v})
+	}
+	row := addonapi.Block{Type: addonapi.BlockRow, ID: rowID(i), Spacing: "small",
+		Children: []addonapi.Block{{Type: addonapi.BlockColumn, Weight: 1, Spacing: "none", Children: lines}}}
+	if (it.Kind == "channel" && it.LogoID > 0) || it.Thumb != "" {
+		row.Name = imgName(i)
+	}
+	return row
+}
+
+func titleLine(it vass.Item, mode string) string {
+	switch {
+	case mode == modeTVNow && it.Now != "":
+		return it.Now // the answer to «what's on» is the program, not the brand
+	case mode == modeTV && it.Number > 0:
+		return fmt.Sprintf("%d · %s", it.Number, it.Title)
+	default:
+		return it.Title
+	}
+}
+
+func detailLine(it vass.Item, mode string) string {
+	switch mode {
+	case modeTVNow:
+		hours := ""
+		if it.NowStart > 0 && it.NowEnd > it.NowStart {
+			hours = " · " + hm(it.NowStart) + "–" + hm(it.NowEnd)
+		}
+		return it.Title + hours
+	case modeTV:
+		return it.Now // what it is giving this minute
+	case modeCont:
+		line := it.Show
+		if it.Season > 0 && it.Episode > 0 {
+			line = fmt.Sprintf("%s · S%02dE%02d", it.Show, it.Season, it.Episode)
+		}
+		if line == "" {
+			line = it.Year
+		}
+		if frac, ok := it.Progress(); ok {
+			if line != "" {
+				line += " · "
+			}
+			line += fmt.Sprintf("%d%%", int(frac*100+0.5))
+		}
+		return line
+	default: // a search: what each row is
+		if it.Show != "" && it.Season > 0 && it.Episode > 0 {
+			return fmt.Sprintf("%s · S%02dE%02d", it.Show, it.Season, it.Episode)
+		}
+		return it.Year
+	}
+}
+
+func hm(epoch int64) string { return time.Unix(epoch, 0).Format("15:04") }
+
+func rowID(i int) string   { return fmt.Sprintf("row%d", i) }
+func imgName(i int) string { return fmt.Sprintf("p%d", i) }
+
+// rowOf reads the row number back off a touch id; -1 when it is not one.
+func rowOf(id string) int {
+	n := 0
+	if !strings.HasPrefix(id, "row") {
+		return -1
+	}
+	for _, r := range id[3:] {
+		if r < '0' || r > '9' {
+			return -1
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
+}

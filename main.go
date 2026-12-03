@@ -3,10 +3,10 @@
 // goes up with its posters, a tap hands the one chosen back to vass, and vass
 // plays it as it always did.
 //
-// This is the skeleton: the commands, the settings and the whole screen flow
-// are here and testable against the fake daemon; the vass client (search,
-// channels, the guide, continue-watching) and the row drawing come next,
-// ported from the picker's firmware version (techo5 PR #831).
+// It is the picker from techo5 PR #831, reborn as an add-on on the screen
+// API. Nothing about how videos play changed on the way: a tap still calls
+// the server's play endpoint with this device's player number, and the server
+// sends the stream through the ordinary video path. The picker only chooses.
 package main
 
 import (
@@ -16,10 +16,14 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
+
+	"github.com/adocampo/techo5-vasspick/internal/vass"
 )
 
 // version is stamped by the release build (-X main.version=vX.Y.Z).
@@ -29,30 +33,22 @@ var version = "dev"
 // away: a minute and a half of nobody, as the firmware version had it.
 const listTime = 75 * time.Second
 
-// server is what the owner set up: where vass lives and who this device is there.
-type server struct {
-	address string
-	token   string
-	player  float64
-}
-
-func (s server) configured() bool { return s.address != "" }
-
-func settingsOf(m map[string]any) server {
-	s := server{}
-	s.address, _ = m["address"].(string)
-	s.token, _ = m["token"].(string)
-	s.player, _ = m["player"].(float64)
-	return s
-}
-
-// picker is the add-on: its connection, its settings, and the one list it has
-// up. The auto-close timer and the awake hold live and die with the list.
+// picker is the add-on: its connection, its server, and the one list it has
+// up. The generation numbers the lists, so an old poster or an old tap can
+// never touch the list after the one it belonged to.
 type picker struct {
-	c   *addonapi.Client
-	srv server
+	c    *addonapi.Client
+	srv  vass.Server
+	lang string
 
-	awake string    // the awake.hold handle, while a list is up
+	mu    sync.Mutex
+	gen   int
+	disp  string // the header the current list wears
+	mode  string
+	items []vass.Item
+	imgs  []string // the images the current list put, dropped when it goes
+
+	awake string // the awake.hold handle, while a list is up
 	auto  *time.Timer
 }
 
@@ -80,7 +76,8 @@ func run() error {
 		return errors.New("this device has no screen: the picker is a Show's")
 	}
 
-	p := &picker{c: c, srv: settingsOf(w.Settings)}
+	p := &picker{c: c, lang: langOf(w.Device.Language)}
+	p.srv = settingsOf(w.Settings)
 	p.auto = time.NewTimer(time.Hour)
 	if !p.auto.Stop() {
 		<-p.auto.C
@@ -104,6 +101,26 @@ func run() error {
 	}
 }
 
+// langOf keeps the subtag the word tables know: "en-GB" reads English, "ca"
+// reads Catalan.
+func langOf(tag string) string {
+	if i := strings.IndexByte(tag, '-'); i >= 0 {
+		tag = tag[:i]
+	}
+	return strings.ToLower(tag)
+}
+
+func settingsOf(m map[string]any) vass.Server {
+	s := vass.Server{}
+	s.URL, _ = m["address"].(string)
+	s.URL = strings.TrimRight(strings.TrimSpace(s.URL), "/")
+	s.Token = strings.TrimSpace(m["token"].(string))
+	if n, ok := m["player"].(float64); ok {
+		s.PlayerID = int(n)
+	}
+	return s
+}
+
 // event answers what the daemon sends of its own accord: commands, and the
 // owner touching the settings.
 func (p *picker) event(ctx context.Context, ev addonapi.Event) {
@@ -122,7 +139,7 @@ func (p *picker) event(ctx context.Context, ev addonapi.Event) {
 			return
 		}
 		p.srv = settingsOf(v.Values)
-		log.Printf("settings saved: server %q, player %.0f", p.srv.address, p.srv.player)
+		log.Printf("settings saved: server %q, player %d", p.srv.URL, p.srv.PlayerID)
 	case addonapi.EventSettingsTest:
 		var st addonapi.SettingsTest
 		if err := json.Unmarshal(ev.Data, &st); err != nil {
@@ -130,48 +147,69 @@ func (p *picker) event(ctx context.Context, ev addonapi.Event) {
 			return
 		}
 		s := settingsOf(st.Values)
-		if !s.configured() {
-			p.c.ReplyTest(ctx, st.Call, false, "no vass server address")
-			return
+		switch {
+		case s.URL == "" || s.Token == "" || s.PlayerID <= 0:
+			p.c.ReplyTest(ctx, st.Call, false, "address, token and player are all needed")
+		default:
+			p.c.ReplyTest(ctx, st.Call, true, "the fields are set; the server is asked when a search comes")
 		}
-		// TODO: ask the server who this player is, once the client is ported.
-		p.c.ReplyTest(ctx, st.Call, true, "the address is set; the live check comes with the client")
 	}
 }
 
-// command is a search asked for: by voice through Home Assistant, which counts
-// as somebody asking, so the page may come up and light the screen.
+// command is a list asked for: by voice through Home Assistant, which counts
+// as somebody asking, so the page may come up and light the screen. The page
+// goes up at once, saying it is searching: the right to open the screen lasts
+// five seconds and a slow server must not spend it.
 func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
-	if !p.srv.configured() {
+	if !p.srv.Ok() {
 		if ce.Call != 0 {
-			p.c.ReplyCommand(ctx, ce.Call, false, "vass is not set up on this device")
+			p.c.ReplyCommand(ctx, ce.Call, false, word(p.lang, "noserver"))
 		}
 		return
 	}
-	var what string
+	mode, q, title := "", "", ""
+	var disp string
 	switch ce.Command {
 	case "pick":
-		what, _ = ce.Args["query"].(string)
+		mode = modeSearch
+		q, _ = ce.Args["query"].(string)
+		disp = q
 	case "channels":
-		word, _ := ce.Args["word"].(string)
-		what = "channels: " + word
+		word_, _ := ce.Args["word"].(string)
+		now, _ := ce.Args["now"].(bool)
+		title = word_
+		if now {
+			mode = modeTVNow
+		} else {
+			mode = modeTV
+		}
+		disp = word(p.lang, mode)
+		if word_ != "" {
+			disp += " · " + word_
+		}
 	case "cont":
-		title, _ := ce.Args["title"].(string)
-		what = "continue: " + title
+		mode = modeCont
+		title, _ = ce.Args["title"].(string)
+		disp = word(p.lang, "cont")
 	default:
 		if ce.Call != 0 {
 			p.c.ReplyCommand(ctx, ce.Call, false, "no such command")
 		}
 		return
 	}
-	log.Printf("%s: %q", ce.Command, what)
 
-	// TODO: ask the vass server for the rows and draw them; for now the page
-	// proves the flow end to end: command in, page up, tap out.
-	if err := p.c.SetScene(ctx, addonapi.OnPage, placeholderScene(what)); err != nil {
+	p.mu.Lock()
+	p.gen++
+	gen := p.gen
+	old := p.imgs
+	p.imgs = nil
+	p.disp, p.mode, p.items = disp, mode, nil
+	p.mu.Unlock()
+
+	if err := p.c.SetScene(ctx, addonapi.OnPage, searchingScene(disp, p.lang)); err != nil {
 		log.Printf("scene.set: %v", err)
 		if ce.Call != 0 {
-			p.c.ReplyCommand(ctx, ce.Call, false, "the screen refused the list")
+			p.c.ReplyCommand(ctx, ce.Call, false, "the screen refused the page")
 		}
 		return
 	}
@@ -181,8 +219,116 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 	}
 	p.keepAwake(ctx)
 	p.auto.Reset(listTime)
+	go p.dropImages(old)
 	if ce.Call != 0 {
-		p.c.ReplyCommand(ctx, ce.Call, true, "the list is on the screen")
+		p.c.ReplyCommand(ctx, ce.Call, true, "the list is going up on the screen")
+	}
+	go p.search(gen, mode, q, title)
+}
+
+// search asks the server and puts the list where the searching page was.
+func (p *picker) search(gen int, mode, q, title string) {
+	ctx := context.Background()
+	var items []vass.Item
+	var err error
+	switch mode {
+	case modeTV, modeTVNow:
+		items, err = p.srv.SearchTV(q)
+	case modeCont:
+		items, err = p.srv.SearchContinue()
+	default:
+		items, err = p.srv.Search(q)
+	}
+	if err == nil && mode == modeCont && title != "" {
+		items = filterTitle(items, title)
+	}
+
+	p.mu.Lock()
+	fresh := gen == p.gen
+	p.mu.Unlock()
+	if !fresh {
+		return // a newer search is up; this answer is about nobody's screen
+	}
+	switch {
+	case err != nil:
+		log.Printf("search: %v", err)
+		p.setPage(ctx, gen, plainScene(err.Error()))
+		return
+	case len(items) == 0:
+		p.setPage(ctx, gen, plainScene(word(p.lang, "empty")))
+		return
+	}
+
+	p.mu.Lock()
+	p.items = items
+	disp := p.disp
+	p.mu.Unlock()
+	if err := p.c.SetScene(ctx, addonapi.OnPage, listScene(disp, items, mode)); err != nil {
+		log.Printf("scene.set: %v", err)
+		return
+	}
+	log.Printf("%s: %d rows", mode, len(items))
+	p.auto.Reset(listTime) // the list gets its minute and a half from when it is up
+	go p.posters(gen, items)
+}
+
+// setPage replaces the page with a plain one, if this list is still the one.
+func (p *picker) setPage(ctx context.Context, gen int, scene addonapi.Block) {
+	p.mu.Lock()
+	fresh := gen == p.gen
+	p.mu.Unlock()
+	if !fresh {
+		return
+	}
+	if err := p.c.SetScene(ctx, addonapi.OnPage, scene); err != nil {
+		log.Printf("scene.set: %v", err)
+	}
+}
+
+// posters fills the list's pictures in, one at a time, until the list is gone
+// or replaced. A poster that will not come is left out: the row shows its
+// words alone. The scene named every picture already, so each one appears on
+// its own as it is put.
+func (p *picker) posters(gen int, items []vass.Item) {
+	ctx := context.Background()
+	for i, it := range items {
+		var b []byte
+		var err error
+		switch {
+		case it.Kind == "channel" && it.LogoID > 0:
+			b, err = p.srv.Logo(it.SrcID, it.LogoID)
+		case it.Thumb != "":
+			b, err = p.srv.Poster(it.LibraryID, it.Thumb)
+		default:
+			continue // nothing to fetch for this row
+		}
+		if err != nil {
+			log.Printf("poster %d: %v", i, err)
+			continue
+		}
+		p.mu.Lock()
+		fresh := gen == p.gen
+		p.mu.Unlock()
+		if !fresh {
+			return
+		}
+		if _, err := p.c.PutImage(ctx, imgName(i), b); err != nil {
+			log.Printf("image.put %d: %v", i, err)
+			continue
+		}
+		p.mu.Lock()
+		if gen == p.gen {
+			p.imgs = append(p.imgs, imgName(i))
+		}
+		p.mu.Unlock()
+	}
+}
+
+// dropImages lets go of the pictures the list before the current one put.
+func (p *picker) dropImages(names []string) {
+	ctx := context.Background()
+	for _, n := range names {
+		p.c.DropImage(ctx, n)
 	}
 }
 
@@ -190,12 +336,10 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 func (p *picker) screenEvent(ctx context.Context, se addonapi.ScreenEvent) {
 	switch se.Event {
 	case addonapi.EventTouch:
-		switch se.Touch.ID {
-		case "close":
+		if i := rowOf(se.Touch.ID); i >= 0 {
+			go p.tap(i)
+		} else if se.Touch.ID == "close" {
 			p.putAway(ctx)
-		default:
-			// TODO: the id of a row hands its video back to vass.
-			log.Printf("touch: %s", se.Touch.ID)
 		}
 	case addonapi.EventBack:
 		p.putAway(ctx)
@@ -207,8 +351,49 @@ func (p *picker) screenEvent(ctx context.Context, se addonapi.ScreenEvent) {
 	}
 }
 
+// tap is a finger on row i: the target goes back to the server, which plays
+// it through the ordinary video path; the list goes away with the video
+// taking the screen. A server that says no leaves the list up with a note, so
+// another row can still be chosen.
+func (p *picker) tap(i int) {
+	ctx := context.Background()
+	p.mu.Lock()
+	if i < 0 || i >= len(p.items) {
+		p.mu.Unlock()
+		return
+	}
+	t := p.items[i].Target()
+	start := p.items[i].Start
+	gen := p.gen
+	p.mu.Unlock()
+
+	err := p.srv.Play(t, start)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if gen != p.gen {
+		return // a newer search is up; this tap's answer is about a list nobody sees
+	}
+	if err != nil {
+		log.Printf("the server said no: %v", err)
+		note := addonapi.Block{Type: addonapi.BlockText, ID: "note",
+			Text: word(p.lang, "cantstart"), Size: "title", MaxLines: 3}
+		if perr := p.c.PatchScene(ctx, addonapi.OnPage, "note", note); perr != nil {
+			log.Printf("scene.patch: %v", perr)
+		}
+		return
+	}
+	p.putAwayLocked(ctx)
+}
+
 // putAway closes the page and lets the screen dim again.
 func (p *picker) putAway(ctx context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.putAwayLocked(ctx)
+}
+
+func (p *picker) putAwayLocked(ctx context.Context) {
 	p.auto.Stop()
 	p.releaseAwake(ctx)
 	if err := p.c.CloseScreen(ctx); err != nil {
@@ -216,8 +401,8 @@ func (p *picker) putAway(ctx context.Context) {
 	}
 }
 
-// keepAwake holds the screen lit while a list waits for a finger, renewing the
-// same handle every time a list goes up.
+// keepAwake holds the screen lit while a list waits for a finger, renewing
+// the same handle every time a list goes up.
 func (p *picker) keepAwake(ctx context.Context) {
 	d := listTime + 15*time.Second
 	if p.awake != "" {
@@ -242,17 +427,15 @@ func (p *picker) releaseAwake(ctx context.Context) {
 	p.awake = ""
 }
 
-// placeholderScene is the page until the vass client arrives: the words of
-// what was asked, and the way out.
-func placeholderScene(what string) addonapi.Block {
-	return addonapi.Block{Type: addonapi.BlockColumn, Spacing: "normal", Children: []addonapi.Block{
-		{Type: addonapi.BlockText, Text: "vass", Size: "small", Bold: true},
-		{Type: addonapi.BlockText, Text: what, Size: "title", MaxLines: 2},
-		{Type: addonapi.BlockText,
-			Text:     "the list of results comes with the vass client. this page proves the flow: command in, page up, tap out.",
-			Size:     "small",
-			MaxLines: 4},
-		{Type: addonapi.BlockSpacer},
-		{Type: addonapi.BlockButton, ID: "close", Label: "Close", Icon: "mdi:close"},
-	}}
+// filterTitle keeps the continue rows whose title or series carries what the
+// user said, as a voice would name it: loose and case-blind.
+func filterTitle(items []vass.Item, title string) []vass.Item {
+	want := strings.ToLower(strings.TrimSpace(title))
+	var out []vass.Item
+	for _, it := range items {
+		if strings.Contains(strings.ToLower(it.Title), want) || strings.Contains(strings.ToLower(it.Show), want) {
+			out = append(out, it)
+		}
+	}
+	return out
 }

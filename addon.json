@@ -6,7 +6,7 @@
   "root": false,
   "memory_mb": 25,
   "api": 1,
-  "capabilities": ["commands", "settings", "screen", "media", "keepawake"],
+  "capabilities": ["commands", "settings", "screen", "keepawake"],
   "commands": [
     {
       "name": "pick",

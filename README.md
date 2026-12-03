@@ -32,10 +32,21 @@ optional; without it the add-on does nothing and says so.
 
 ## Status
 
-**Skeleton.** The commands, the settings and the screen flow (page up on a
-command, the screen lit, auto-close after 75 s of nobody, tap out) work and are
-testable against the fake daemon. The vass client and the row drawing are being
-ported from the firmware version.
+**The port works.** Search, the channel guide, the "what's on" table and
+"continue watching" all draw as scenes, posters fill in as they arrive, and a
+tap hands the chosen row back to the vass server — which plays it through the
+ordinary video path, exactly as the firmware version did. That is why the
+add-on asks for no `media` capability: the picker only chooses, vass still
+plays, and the resume position travels in the play call as it always did.
+
+Two honest differences from the firmware version:
+
+- the plain channel list draws as the guide table (logo, name, what it is
+  airing) rather than the logo wall: scenes have no grid block, and the
+  maintainer confirmed rows are the way — the wall can come back as rows of
+  logos once it is seen on real glass;
+- the words are in English, Spanish and Catalan; every other screen reads
+  English until the tables grow.
 
 ## Developing against the fake daemon
 
@@ -50,8 +61,13 @@ go build -o techo5-vasspick .
 /tmp/techo5-addon-fake -manifest addon.json -png /tmp/vasspick -settings settings.json -- ./techo5-vasspick
 ```
 
-(`settings.json` is a JSON object of the settings, e.g.
-`{"address":"http://vass.local:8384","token":"x","player":2}`.)
+(`settings.json` is a JSON file of the settings, e.g.
+`{"address":"http://127.0.0.1:8399","token":"x","player":2}`.)
+
+`tools/stub_vass.py` answers like a vass server with canned rows and
+solid-colour posters, on port 8399: run it, point the settings at it, and the
+whole flow — search, posters, tap, play call — is testable without a media
+server.
 
 From its keyboard, the fake daemon sends what a device would:
 
