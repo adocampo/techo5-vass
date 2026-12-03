@@ -6,10 +6,6 @@ Show, so a voice search that could be several videos is chosen with a finger:
 the list goes up with its posters, a tap hands the one chosen back to vass,
 and vass plays it as it always did.
 
-It is the picker from [techo5 PR #831](https://github.com/HuskerMinion/techo5/pull/831),
-reborn as an add-on on the screen API (`screen1`) after the maintainer
-reasonably declined to carry 2,500 lines of it in the firmware.
-
 ## What it does
 
 - **`pick`** — a media search goes on the screen as a list with posters; a tap
