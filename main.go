@@ -23,7 +23,15 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 
+	"github.com/adocampo/techo5-vass/internal/pics"
 	"github.com/adocampo/techo5-vass/internal/vass"
+)
+
+// posterBox and logoBox are what a row's picture is refit to: the poster at
+// the row's height, the channel logo at the small square the row gives it.
+var (
+	posterBox = [2]int{160, 240}
+	logoBox   = [2]int{120, 120}
 )
 
 // version is stamped by the release build (-X main.version=vX.Y.Z).
@@ -292,6 +300,9 @@ func (p *picker) setPage(ctx context.Context, gen int, scene addonapi.Block) {
 func (p *picker) posters(gen int, items []vass.Item) {
 	ctx := context.Background()
 	for i, it := range items {
+		if i >= maxImages {
+			return // the scene shows no picture past the cap; do not fetch one
+		}
 		var b []byte
 		var err error
 		switch {
@@ -302,6 +313,17 @@ func (p *picker) posters(gen int, items []vass.Item) {
 		default:
 			continue // nothing to fetch for this row
 		}
+		if err != nil {
+			log.Printf("poster %d: %v", i, err)
+			continue
+		}
+		// Refit to what the row draws at: a full poster would be refused for
+		// size or would eat the budget counting its raw pixels.
+		box := posterBox
+		if it.Kind == "channel" {
+			box = logoBox
+		}
+		b, err = pics.Fit(b, box[0], box[1])
 		if err != nil {
 			log.Printf("poster %d: %v", i, err)
 			continue

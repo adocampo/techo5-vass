@@ -22,6 +22,10 @@ import (
 // list in as they come and nothing waits on one.
 const (
 	SearchWait = 15 * time.Second
+	// ResumeWait is longer than a search's: the resume row walks every
+	// library of the server and a live one can take over a quarter minute.
+	// The page is already up saying it is searching, so the wait is patient.
+	ResumeWait = 30 * time.Second
 	posterWait = 12 * time.Second
 	playWait   = 12 * time.Second
 
@@ -48,7 +52,10 @@ var (
 	errNotHTTP  = fmt.Errorf("the vass address is not an http or https address")
 )
 
-var client = &http.Client{Timeout: 20 * time.Second}
+// The client's own ceiling is above the longest wait a call gives itself
+// (the resume row's thirty seconds), so it is the per-call context that
+// decides when a server is too slow, not a blanket timeout underneath.
+var client = &http.Client{Timeout: 35 * time.Second}
 
 // rawItem is one search result as the server sends it. Only what the list and
 // the play call need are read; year is kept loose because a library that
@@ -237,7 +244,7 @@ func (s Server) SearchTV(q string) ([]Item, error) {
 // left half watched, newest first. Each row plays on from where it was left,
 // which is why the position travels with it.
 func (s Server) SearchContinue() ([]Item, error) {
-	body, err := s.fetch(s.URL+"/api/watch/resume", SearchWait, "continue")
+	body, err := s.fetch(s.URL+"/api/watch/resume", ResumeWait, "continue")
 	if err != nil {
 		return nil, err
 	}

@@ -77,6 +77,13 @@ func plainScene(disp string) addonapi.Block {
 	}}
 }
 
+// maxImages is how many rows of a page carry a picture: the daemon allows
+// thirty-two images on a page, and a channel list of ninety would spend them
+// all on the first screen. Rows past the cap are words alone — still whole,
+// still tappable, just without the logo — and the poster fetch never asks
+// for what the scene will not show.
+const maxImages = 30
+
 // rowBlock dresses one row: the picture by the name the poster will be put
 // under (its place stays empty until it is), the two lines, and the bar when
 // the row has a clock to run against. The whole row is tapped as itself.
@@ -91,7 +98,7 @@ func rowBlock(i int, it vass.Item, mode string) addonapi.Block {
 	}
 	row := addonapi.Block{Type: addonapi.BlockRow, ID: rowID(i), Spacing: "small",
 		Children: []addonapi.Block{{Type: addonapi.BlockColumn, Weight: 1, Spacing: "none", Children: lines}}}
-	if (it.Kind == "channel" && it.LogoID > 0) || it.Thumb != "" {
+	if i < maxImages && ((it.Kind == "channel" && it.LogoID > 0) || it.Thumb != "") {
 		row.Name = imgName(i)
 	}
 	return row
@@ -114,6 +121,9 @@ func detailLine(it vass.Item, mode string) string {
 		hours := ""
 		if it.NowStart > 0 && it.NowEnd > it.NowStart {
 			hours = " · " + hm(it.NowStart) + "–" + hm(it.NowEnd)
+		}
+		if it.Now == it.Title {
+			return strings.TrimSpace(strings.TrimPrefix(hours, " · ")) // the channel's own name is not a program
 		}
 		return it.Title + hours
 	case modeTV:
