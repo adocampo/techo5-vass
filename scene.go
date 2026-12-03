@@ -7,7 +7,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 
-	"github.com/adocampo/techo5-vasspick/internal/vass"
+	"github.com/adocampo/techo5-vass/internal/vass"
 )
 
 // The four lists the picker draws. What changes between them is the data and

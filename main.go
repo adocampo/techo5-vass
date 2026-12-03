@@ -1,4 +1,4 @@
-// techo5-vasspick puts a vass search on the screen of a TECHO5 Show, so a
+// techo5-vass puts a vass search on the screen of a TECHO5 Show, so a
 // voice search that could be several videos is chosen with a finger: the list
 // goes up with its posters, a tap hands the one chosen back to vass, and vass
 // plays it as it always did.
@@ -23,7 +23,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 
-	"github.com/adocampo/techo5-vasspick/internal/vass"
+	"github.com/adocampo/techo5-vass/internal/vass"
 )
 
 // version is stamped by the release build (-X main.version=vX.Y.Z).
@@ -70,7 +70,7 @@ func run() error {
 	defer c.Close()
 
 	w := c.Welcome()
-	log.Printf("techo5-vasspick %s: on a %s %dx%d (%s), capabilities %v",
+	log.Printf("techo5-vass %s: on a %s %dx%d (%s), capabilities %v",
 		version, w.Device.Family, w.Device.Width, w.Device.Height, w.Device.Language, w.Capabilities)
 	if w.Device.Width == 0 {
 		return errors.New("this device has no screen: the picker is a Show's")

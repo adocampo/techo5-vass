@@ -1,4 +1,4 @@
-# techo5-vasspick
+# techo5-vass
 
 A [TECHO5](https://github.com/HuskerMinion/techo5) add-on that puts a
 [vass](https://github.com/adocampo/video-assistant) search on the screen of a
@@ -53,8 +53,8 @@ the device's own checks and a PNG of every scene:
 git clone https://github.com/HuskerMinion/techo5 /tmp/techo5
 (cd /tmp/techo5/echod && go build -o /tmp/techo5-addon-fake ./cmd/techo5-addon-fake)
 
-go build -o techo5-vasspick .
-/tmp/techo5-addon-fake -manifest addon.json -png /tmp/vasspick -settings settings.json -- ./techo5-vasspick
+go build -o techo5-vass .
+/tmp/techo5-addon-fake -manifest addon.json -png /tmp/vasspick -settings settings.json -- ./techo5-vass
 ```
 
 (`settings.json` is a JSON file of the settings, e.g.
@@ -77,7 +77,7 @@ quit
 The manifest is checked the way a device checks it:
 
 ```sh
-(cd /tmp/techo5/echod && go run ./cmd/mkcatalog -manifest ../../techo5-vasspick/addon.json)
+(cd /tmp/techo5/echod && go run ./cmd/mkcatalog -manifest ../../techo5-vass/addon.json)
 ```
 
 ## Releasing

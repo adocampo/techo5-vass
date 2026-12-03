@@ -1,7 +1,7 @@
 {
-  "id": "techo5-vasspick",
+  "id": "techo5-vass",
   "version": "0.1.0",
-  "command": ["techo5-vasspick"],
+  "command": ["techo5-vass"],
   "ports": [],
   "root": false,
   "memory_mb": 25,

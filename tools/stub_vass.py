@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A stub vass server: canned answers shaped like the real one, for testing
-techo5-vasspick against the fake daemon. Posters are solid-color PNGs drawn
+techo5-vass against the fake daemon. Posters are solid-color PNGs drawn
 without PIL."""
 import json, struct, zlib, time
 from http.server import BaseHTTPRequestHandler, HTTPServer

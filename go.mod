@@ -1,4 +1,4 @@
-module github.com/adocampo/techo5-vasspick
+module github.com/adocampo/techo5-vass
 
 go 1.27.4
 
