@@ -84,6 +84,12 @@ func plainScene(disp string) addonapi.Block {
 // for what the scene will not show.
 const maxImages = 30
 
+// maxRows is how many rows a list may carry: the daemon takes a scene of at
+// most 64 KB and a row costs about 310 bytes, so a two-hundred-channel guide
+// would be refused whole and the page would sit saying "Searching…". Rows
+// past the cap are simply not shown; the voice can always ask narrower.
+const maxRows = 150
+
 // rowBlock dresses one row: the picture by the name the poster will be put
 // under (its place stays empty until it is), the two lines, and the bar when
 // the row has a clock to run against. The whole row is tapped as itself.

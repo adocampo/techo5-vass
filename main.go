@@ -122,11 +122,24 @@ func settingsOf(m map[string]any) vass.Server {
 	s := vass.Server{}
 	s.URL, _ = m["address"].(string)
 	s.URL = strings.TrimRight(strings.TrimSpace(s.URL), "/")
-	s.Token = strings.TrimSpace(m["token"].(string))
+	// A fresh install says hello with no settings saved yet: the token is
+	// simply not there, and an unchecked assertion would panic the add-on
+	// into the daemon's restart loop before the owner ever reaches the card.
+	tok, _ := m["token"].(string)
+	s.Token = strings.TrimSpace(tok)
 	if n, ok := m["player"].(float64); ok {
 		s.PlayerID = int(n)
 	}
 	return s
+}
+
+// server reads the settings as they are now. A settings save can land while a
+// search or a tap is in flight, and those run on their own goroutines: the
+// lock is what keeps a goroutine from reading a half-swapped server.
+func (p *picker) server() vass.Server {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.srv
 }
 
 // event answers what the daemon sends of its own accord: commands, and the
@@ -146,8 +159,11 @@ func (p *picker) event(ctx context.Context, ev addonapi.Event) {
 			log.Printf("settings event: %v", err)
 			return
 		}
-		p.srv = settingsOf(v.Values)
-		log.Printf("settings saved: server %q, player %d", p.srv.URL, p.srv.PlayerID)
+		s := settingsOf(v.Values)
+		p.mu.Lock()
+		p.srv = s
+		p.mu.Unlock()
+		log.Printf("settings saved: server %q, player %d", s.URL, s.PlayerID)
 	case addonapi.EventSettingsTest:
 		var st addonapi.SettingsTest
 		if err := json.Unmarshal(ev.Data, &st); err != nil {
@@ -169,7 +185,7 @@ func (p *picker) event(ctx context.Context, ev addonapi.Event) {
 // goes up at once, saying it is searching: the right to open the screen lasts
 // five seconds and a slow server must not spend it.
 func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
-	if !p.srv.Ok() {
+	if !p.server().Ok() {
 		if ce.Call != 0 {
 			p.c.ReplyCommand(ctx, ce.Call, false, word(p.lang, "noserver"))
 		}
@@ -225,7 +241,9 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 		// busy: nobody asked just now, or another add-on holds the screen.
 		log.Printf("screen.open: %v", err)
 	}
-	p.keepAwake(ctx)
+	p.mu.Lock()
+	p.keepAwake(ctx) // awake is shared with a tap's goroutine: under the lock
+	p.mu.Unlock()
 	p.auto.Reset(listTime)
 	go p.dropImages(old)
 	if ce.Call != 0 {
@@ -237,18 +255,22 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 // search asks the server and puts the list where the searching page was.
 func (p *picker) search(gen int, mode, q, title string) {
 	ctx := context.Background()
+	srv := p.server()
 	var items []vass.Item
 	var err error
 	switch mode {
 	case modeTV, modeTVNow:
-		items, err = p.srv.SearchTV(q)
+		items, err = srv.SearchTV(q)
 	case modeCont:
-		items, err = p.srv.SearchContinue()
+		items, err = srv.SearchContinue()
 	default:
-		items, err = p.srv.Search(q)
+		items, err = srv.Search(q)
 	}
 	if err == nil && mode == modeCont && title != "" {
 		items = filterTitle(items, title)
+	}
+	if len(items) > maxRows {
+		items = items[:maxRows] // the scene has a byte ceiling; see maxRows
 	}
 
 	p.mu.Lock()
@@ -273,6 +295,8 @@ func (p *picker) search(gen int, mode, q, title string) {
 	p.mu.Unlock()
 	if err := p.c.SetScene(ctx, addonapi.OnPage, listScene(disp, items, mode)); err != nil {
 		log.Printf("scene.set: %v", err)
+		// the page would otherwise sit saying "Searching…" forever
+		p.setPage(ctx, gen, plainScene(err.Error()))
 		return
 	}
 	log.Printf("%s: %d rows", mode, len(items))
@@ -299,6 +323,7 @@ func (p *picker) setPage(ctx context.Context, gen int, scene addonapi.Block) {
 // its own as it is put.
 func (p *picker) posters(gen int, items []vass.Item) {
 	ctx := context.Background()
+	srv := p.server()
 	for i, it := range items {
 		if i >= maxImages {
 			return // the scene shows no picture past the cap; do not fetch one
@@ -307,9 +332,9 @@ func (p *picker) posters(gen int, items []vass.Item) {
 		var err error
 		switch {
 		case it.Kind == "channel" && it.LogoID > 0:
-			b, err = p.srv.Logo(it.SrcID, it.LogoID)
+			b, err = srv.Logo(it.SrcID, it.LogoID)
 		case it.Thumb != "":
-			b, err = p.srv.Poster(it.LibraryID, it.Thumb)
+			b, err = srv.Poster(it.LibraryID, it.Thumb)
 		default:
 			continue // nothing to fetch for this row
 		}
@@ -386,10 +411,11 @@ func (p *picker) tap(i int) {
 	}
 	t := p.items[i].Target()
 	start := p.items[i].Start
+	srv := p.srv
 	gen := p.gen
 	p.mu.Unlock()
 
-	err := p.srv.Play(t, start)
+	err := srv.Play(t, start)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -421,10 +447,17 @@ func (p *picker) putAwayLocked(ctx context.Context) {
 	if err := p.c.CloseScreen(ctx); err != nil {
 		log.Printf("screen.close: %v", err)
 	}
+	// The daemon keeps every image.put until told otherwise: a closed list
+	// would otherwise hold its posters — up to a few megabytes — for nothing.
+	if names := p.imgs; len(names) > 0 {
+		p.imgs = nil
+		go p.dropImages(names)
+	}
 }
 
 // keepAwake holds the screen lit while a list waits for a finger, renewing
-// the same handle every time a list goes up.
+// the same handle every time a list goes up. It runs under p.mu: a tap's
+// goroutine releases the same handle when the list goes away.
 func (p *picker) keepAwake(ctx context.Context) {
 	d := listTime + 15*time.Second
 	if p.awake != "" {
