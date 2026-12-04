@@ -393,7 +393,9 @@ func (p *picker) screenEvent(ctx context.Context, se addonapi.ScreenEvent) {
 	case addonapi.EventScreenState:
 		if se.State.On == addonapi.OnPage && !se.State.Shown {
 			p.auto.Stop()
+			p.mu.Lock() // awake is shared with command and with a tap's goroutine
 			p.releaseAwake(ctx)
+			p.mu.Unlock()
 		}
 	}
 }
@@ -474,6 +476,7 @@ func (p *picker) keepAwake(ctx context.Context) {
 	p.awake = a.Handle
 }
 
+// releaseAwake lets the screen dim again. Like keepAwake, it runs under p.mu.
 func (p *picker) releaseAwake(ctx context.Context) {
 	if p.awake == "" {
 		return

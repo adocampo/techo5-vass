@@ -14,6 +14,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: the tag is the version
+        run: |
+          want=$(grep -o '"version": *"[^"]*"' addon.json | cut -d'"' -f4)
+          if [ "v${want}" != "${GITHUB_REF_NAME}" ]; then
+            echo "addon.json says ${want}, the tag is ${GITHUB_REF_NAME}: they must match" && exit 1
+          fi
       - name: build static binaries
         env:
           CGO_ENABLED: "0"
