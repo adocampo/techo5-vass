@@ -122,18 +122,21 @@ func titleLine(it vass.Item, mode string) string {
 }
 
 func detailLine(it vass.Item, mode string) string {
+	hours := ""
+	if it.NowStart > 0 && it.NowEnd > it.NowStart {
+		hours = " · " + hm(it.NowStart) + "–" + hm(it.NowEnd)
+	}
 	switch mode {
 	case modeTVNow:
-		hours := ""
-		if it.NowStart > 0 && it.NowEnd > it.NowStart {
-			hours = " · " + hm(it.NowStart) + "–" + hm(it.NowEnd)
-		}
 		if it.Now == it.Title {
 			return strings.TrimSpace(strings.TrimPrefix(hours, " · ")) // the channel's own name is not a program
 		}
 		return it.Title + hours
 	case modeTV:
-		return it.Now // what it is giving this minute
+		if it.Now == it.Title {
+			return strings.TrimSpace(strings.TrimPrefix(hours, " · "))
+		}
+		return it.Now + hours // what it is giving this minute, with its hours
 	case modeCont:
 		line := it.Show
 		if it.Season > 0 && it.Episode > 0 {
