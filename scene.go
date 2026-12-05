@@ -94,9 +94,13 @@ const maxRows = 150
 // under (its place stays empty until it is), the two lines, and the bar when
 // the row has a clock to run against. The whole row is tapped as itself.
 func rowBlock(i int, it vass.Item, mode string) addonapi.Block {
+	size, detail := "", "small"
+	if mode == modeTV || mode == modeTVNow {
+		size, detail = "title", "body" // a channel list reads better big: three rows, not four
+	}
 	lines := []addonapi.Block{
-		{Type: addonapi.BlockText, Text: titleLine(it, mode), Bold: true, MaxLines: 1},
-		{Type: addonapi.BlockText, Text: detailLine(it, mode), Size: "small", MaxLines: 2},
+		{Type: addonapi.BlockText, Text: titleLine(it, mode), Bold: true, MaxLines: 1, Size: size},
+		{Type: addonapi.BlockText, Text: detailLine(it, mode), Size: detail, MaxLines: 2},
 	}
 	if frac, ok := it.Progress(); ok {
 		v := frac
