@@ -201,6 +201,7 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 	case "channels":
 		word_, _ := ce.Args["word"].(string)
 		now, _ := ce.Args["now"].(bool)
+		q = word_ // the word filters: without it the server sends every channel
 		title = word_
 		if now {
 			mode = modeTVNow
