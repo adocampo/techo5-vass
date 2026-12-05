@@ -94,9 +94,13 @@ const maxRows = 150
 // under (its place stays empty until it is), the two lines, and the bar when
 // the row has a clock to run against. The whole row is tapped as itself.
 func rowBlock(i int, it vass.Item, mode string) addonapi.Block {
+	size, detail := "", "small"
+	if mode == modeTV || mode == modeTVNow {
+		size, detail = "title", "body" // a channel list reads better big: three rows, not four
+	}
 	lines := []addonapi.Block{
-		{Type: addonapi.BlockText, Text: titleLine(it, mode), Bold: true, MaxLines: 1},
-		{Type: addonapi.BlockText, Text: detailLine(it, mode), Size: "small", MaxLines: 2},
+		{Type: addonapi.BlockText, Text: titleLine(it, mode), Bold: true, MaxLines: 1, Size: size},
+		{Type: addonapi.BlockText, Text: detailLine(it, mode), Size: detail, MaxLines: 2},
 	}
 	if frac, ok := it.Progress(); ok {
 		v := frac
@@ -122,18 +126,21 @@ func titleLine(it vass.Item, mode string) string {
 }
 
 func detailLine(it vass.Item, mode string) string {
+	hours := ""
+	if it.NowStart > 0 && it.NowEnd > it.NowStart {
+		hours = " · " + hm(it.NowStart) + "–" + hm(it.NowEnd)
+	}
 	switch mode {
 	case modeTVNow:
-		hours := ""
-		if it.NowStart > 0 && it.NowEnd > it.NowStart {
-			hours = " · " + hm(it.NowStart) + "–" + hm(it.NowEnd)
-		}
 		if it.Now == it.Title {
 			return strings.TrimSpace(strings.TrimPrefix(hours, " · ")) // the channel's own name is not a program
 		}
 		return it.Title + hours
 	case modeTV:
-		return it.Now // what it is giving this minute
+		if it.Now == it.Title {
+			return strings.TrimSpace(strings.TrimPrefix(hours, " · "))
+		}
+		return it.Now + hours // what it is giving this minute, with its hours
 	case modeCont:
 		line := it.Show
 		if it.Season > 0 && it.Episode > 0 {
