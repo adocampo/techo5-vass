@@ -46,7 +46,9 @@ const listTime = 75 * time.Second
 // never touch the list after the one it belonged to.
 type picker struct {
 	c    *addonapi.Client
-	srv  vass.Server
+	srv  vass.Server // the one in force: the card if filled, else what vass pushed
+	card vass.Server // the settings card, as the owner last saved it
+	prov vass.Server // what vass pushed through set_config
 	lang string
 
 	mu    sync.Mutex
@@ -85,7 +87,12 @@ func run() error {
 	}
 
 	p := &picker{c: c, lang: langOf(w.Device.Language)}
-	p.srv = settingsOf(w.Settings)
+	p.card = settingsOf(w.Settings)
+	p.prov = loadProvisioned()
+	p.srv = inForce(p.card, p.prov)
+	if p.prov.Ok() && !p.card.Ok() {
+		log.Printf("running on what vass pushed: %s (player %d)", p.prov.URL, p.prov.PlayerID)
+	}
 	p.auto = time.NewTimer(time.Hour)
 	if !p.auto.Stop() {
 		<-p.auto.C
@@ -133,6 +140,16 @@ func settingsOf(m map[string]any) vass.Server {
 	return s
 }
 
+// inForce is which server the picker talks to: the owner's card wins when it
+// is filled — a hand-written setting is an override — and what vass pushed
+// with set_config carries the device until then.
+func inForce(card, prov vass.Server) vass.Server {
+	if card.Ok() {
+		return card
+	}
+	return prov
+}
+
 // server reads the settings as they are now. A settings save can land while a
 // search or a tap is in flight, and those run on their own goroutines: the
 // lock is what keeps a goroutine from reading a half-swapped server.
@@ -161,7 +178,8 @@ func (p *picker) event(ctx context.Context, ev addonapi.Event) {
 		}
 		s := settingsOf(v.Values)
 		p.mu.Lock()
-		p.srv = s
+		p.card = s
+		p.srv = inForce(p.card, p.prov)
 		p.mu.Unlock()
 		log.Printf("settings saved: server %q, player %d", s.URL, s.PlayerID)
 	case addonapi.EventSettingsTest:
@@ -172,10 +190,12 @@ func (p *picker) event(ctx context.Context, ev addonapi.Event) {
 		}
 		s := settingsOf(st.Values)
 		switch {
-		case s.URL == "" || s.Token == "" || s.PlayerID <= 0:
-			p.c.ReplyTest(ctx, st.Call, false, "address, token and player are all needed")
-		default:
+		case s.Ok():
 			p.c.ReplyTest(ctx, st.Call, true, "the fields are set; the server is asked when a search comes")
+		case p.server().Ok():
+			p.c.ReplyTest(ctx, st.Call, true, "left empty: vass provisions this device itself")
+		default:
+			p.c.ReplyTest(ctx, st.Call, false, "fill in address, token and player — or leave them all empty and let vass set itself up")
 		}
 	}
 }
@@ -185,6 +205,13 @@ func (p *picker) event(ctx context.Context, ev addonapi.Event) {
 // goes up at once, saying it is searching: the right to open the screen lasts
 // five seconds and a slow server must not spend it.
 func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
+	// set_config is how vass introduces itself: it has to work before there
+	// is any server to talk to, so it answers ahead of the "not configured"
+	// gate that every list-running command passes through.
+	if ce.Command == "set_config" {
+		p.setConfig(ctx, ce)
+		return
+	}
 	if !p.server().Ok() {
 		if ce.Call != 0 {
 			p.c.ReplyCommand(ctx, ce.Call, false, word(p.lang, "noserver"))
@@ -251,6 +278,43 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 		p.c.ReplyCommand(ctx, ce.Call, true, "the list is going up on the screen")
 	}
 	go p.search(gen, mode, q, title)
+}
+
+// setConfig is vass pushing its address, a device token and the player
+// number, so the owner never types a thing: it lands in the state directory
+// and takes effect at once — though a filled settings card still outranks
+// it. vass retries hourly while a device refuses, so a half-sent config is
+// worth a clear no.
+func (p *picker) setConfig(ctx context.Context, ce addonapi.CommandEvent) {
+	url_, _ := ce.Args["url"].(string)
+	tok, _ := ce.Args["token"].(string)
+	pid, _ := ce.Args["player_id"].(float64)
+	s := vass.Server{
+		URL:      strings.TrimRight(strings.TrimSpace(url_), "/"),
+		Token:    strings.TrimSpace(tok),
+		PlayerID: int(pid),
+	}
+	if !s.Ok() {
+		if ce.Call != 0 {
+			p.c.ReplyCommand(ctx, ce.Call, false, "url, token and player_id are all needed")
+		}
+		return
+	}
+	if err := saveProvisioned(s); err != nil {
+		log.Printf("set_config: %v", err)
+		if ce.Call != 0 {
+			p.c.ReplyCommand(ctx, ce.Call, false, "could not save: "+err.Error())
+		}
+		return
+	}
+	p.mu.Lock()
+	p.prov = s
+	p.srv = inForce(p.card, p.prov)
+	p.mu.Unlock()
+	log.Printf("provisioned by vass: %s (player %d)", s.URL, s.PlayerID)
+	if ce.Call != 0 {
+		p.c.ReplyCommand(ctx, ce.Call, true, "saved: this device now knows its vass")
+	}
 }
 
 // search asks the server and puts the list where the searching page was.
