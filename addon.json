@@ -1,12 +1,13 @@
 {
   "id": "techo5-vass",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "command": ["techo5-vass"],
   "ports": [],
   "root": false,
   "memory_mb": 25,
   "api": 1,
-  "capabilities": ["commands", "settings", "screen", "keepawake"],
+  "capabilities": ["commands", "settings", "screen", "screen.full", "keepawake"],
+  "drawer": false,
   "commands": [
     {
       "name": "pick",

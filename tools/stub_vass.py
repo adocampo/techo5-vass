@@ -46,6 +46,8 @@ CHANNELS = {"items": [
     {"title": "La 1", "number": 1, "src_id": 1, "channel_id": 10, "logo_id": 5},
     {"title": "Antena 3", "number": 4, "src_id": 1, "channel_id": 11, "logo_id": 6},
     {"title": "TV3", "number": 25, "src_id": 1, "channel_id": 12, "logo_id": 7},
+    {"title": "laSexta", "number": 26, "src_id": 1, "channel_id": 13, "logo_id": 8},
+    {"title": "La 2", "number": 2, "src_id": 1, "channel_id": 14, "logo_id": 9},
 ]}
 
 EPG = {"channels": {
