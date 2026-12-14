@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -333,12 +334,144 @@ func YearText(raw json.RawMessage) string {
 	return ""
 }
 
+// Section is one row of the picker's home as GET /api/discover answers it:
+// the i18n key the picker puts over it and its items, in the order the
+// server assembled them. A section the server could not build is simply
+// absent from the answer; the picker paints what arrives and nothing else.
+type Section struct {
+	ID       string
+	TitleKey string
+	Items    []DiscItem
+}
+
+// DiscItem is one home row: the words and picture that dress it, and the
+// action a tap launches.
+type DiscItem struct {
+	Title    string
+	Subtitle string
+	Poster   string   // absolute, or a path on the server; "" for no picture
+	Progress *float64 // how far it was left off, when the server says
+	Action   Action
+}
+
+// Action is what a tap on a home row does: play the target through the
+// ordinary door, or search a title through the ordinary flow. The target
+// travels as it arrived — the server already shapes what /api/play wants,
+// kind and all — so the picker never has to know every kind there is.
+type Action struct {
+	Type   string // "play" or "search"
+	Target json.RawMessage
+	Start  int
+	Query  string
+}
+
+// Discover asks the server for the home's sections, already assembled. The
+// wait is the resume row's patient one: the server answers at once from its
+// caches and, cold, budgets every section itself — a slow trend is the
+// server's to cache, never a reason to blank the home.
+func (s Server) Discover(lang string) ([]Section, error) {
+	u := s.URL + "/api/discover?lang=" + url.QueryEscape(lang)
+	body, err := s.fetch(u, ResumeWait, "discover")
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		Sections []struct {
+			ID       string `json:"id"`
+			TitleKey string `json:"title_key"`
+			Items    []struct {
+				Title    string   `json:"title"`
+				Subtitle string   `json:"subtitle"`
+				Poster   string   `json:"poster_url"`
+				Progress *float64 `json:"progress"`
+				Action   struct {
+					Type   string          `json:"type"`
+					Target json.RawMessage `json:"target"`
+					Start  int             `json:"start"`
+					Query  string          `json:"query"`
+				} `json:"action"`
+			} `json:"items"`
+		} `json:"sections"`
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return nil, fmt.Errorf("the discover answer is not what it should be: %w", err)
+	}
+	var out []Section
+	for _, r := range reply.Sections {
+		var items []DiscItem
+		for _, it := range r.Items {
+			a := Action{Type: it.Action.Type, Target: it.Action.Target,
+				Start: it.Action.Start, Query: it.Action.Query}
+			if it.Title == "" || !a.usable() {
+				continue // a row the tap could not launch is no row at all
+			}
+			if it.Progress != nil {
+				f := *it.Progress
+				f = math.Min(math.Max(f, 0), 1)
+				it.Progress = &f
+			}
+			items = append(items, DiscItem{Title: it.Title, Subtitle: it.Subtitle,
+				Poster: it.Poster, Progress: it.Progress, Action: a})
+		}
+		if len(items) == 0 {
+			continue // an empty section is one the server forgot to withhold
+		}
+		out = append(out, Section{ID: r.ID, TitleKey: r.TitleKey, Items: items})
+	}
+	return out, nil
+}
+
+// usable is whether a tap on this row can go somewhere: a play needs its
+// target whole, a search its title.
+func (a Action) usable() bool {
+	switch a.Type {
+	case "play":
+		return len(a.Target) > 0 && string(a.Target) != "null"
+	case "search":
+		return strings.TrimSpace(a.Query) != ""
+	}
+	return false
+}
+
 // Poster fetches one picture through the server's proxy, which holds the
 // media server's own secret: the token here is the only thing that leaves
 // the device.
 func (s Server) Poster(libraryID int, path string) ([]byte, error) {
 	u := fmt.Sprintf("%s/api/plex/image/%d?path=%s", s.URL, libraryID, url.QueryEscape(path))
 	return s.fetch(u, posterWait, "poster")
+}
+
+// PosterURL fetches one of the home's pictures by the address the server
+// gave for it: a path on the server rides the bearer like every other call;
+// an absolute address (a CDN's) is fetched as it is, with no token — this
+// device's secret never leaves toward a third party.
+func (s Server) PosterURL(u string) ([]byte, error) {
+	switch {
+	case strings.HasPrefix(u, "/"):
+		return s.fetch(s.URL+u, posterWait, "poster")
+	case strings.HasPrefix(u, "http://"), strings.HasPrefix(u, "https://"):
+		ctx, cancel := context.WithTimeout(context.Background(), posterWait)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("the poster could not be reached: %w", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, MaxPosterBytes))
+		if err != nil {
+			return nil, fmt.Errorf("the poster answer came apart: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("the server said %s to the poster", reason(body, resp.Status))
+		}
+		return body, nil
+	default:
+		return nil, fmt.Errorf("the poster address is neither a path nor a URL: %q", clip(u, 60))
+	}
 }
 
 // Logo fetches a channel's picture through the server's Dispatcharr proxy.
@@ -352,7 +485,21 @@ func (s Server) Logo(srcID, logoID int) ([]byte, error) {
 // package's business. Start is where to begin playing — zero for a fresh
 // pick, the saved position for a continue-watching row.
 func (s Server) Play(t PlayTarget, start int) error {
-	body, err := json.Marshal(map[string]any{"player_id": s.PlayerID, "target": t, "start": start})
+	target, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	return s.playWith(target, start)
+}
+
+// PlayRaw is Play with a target that arrived ready from the server — a home
+// row's — so it travels back to /api/play exactly as it came.
+func (s Server) PlayRaw(target json.RawMessage, start int) error {
+	return s.playWith(target, start)
+}
+
+func (s Server) playWith(target json.RawMessage, start int) error {
+	body, err := json.Marshal(map[string]any{"player_id": s.PlayerID, "target": target, "start": start})
 	if err != nil {
 		return err
 	}
