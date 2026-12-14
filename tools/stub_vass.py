@@ -21,7 +21,9 @@ def png(rgb, w=120, h=180):
 POSTERS = {"/library/585/thumb.jpg": png((180, 30, 30)),
            "/library/586/thumb.jpg": png((30, 90, 180)),
            "/resume/dune2.jpg": png((180, 120, 30)),
-           "/resume/shogun.jpg": png((60, 150, 90))}
+           "/resume/shogun.jpg": png((60, 150, 90)),
+           "/static/trend.png": png((150, 40, 150)),
+           "/static/logo.png": png((40, 150, 150))}
 
 SEARCH = {"items": [
     {"ratingKey": "101", "title": "Dune", "year": 2021, "kind": "movie",
@@ -59,6 +61,50 @@ EPG = {"channels": {
                    "end": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW + 1200))}},
 }}
 
+# The home's sections as GET /api/discover answers them: one row per kind of
+# action (plex play with a position, darr, plugin, file, darrvod, search)
+# and both kinds of poster address (a path on the server, an absolute URL).
+DISCOVER = {"sections": [
+    {"id": "cont", "title_key": "cont", "items": [
+        {"title": "Dune: Part Two", "subtitle": "2024",
+         "poster_url": "/api/plex/image/1?path=/resume/dune2.jpg",
+         "progress": 0.51,
+         "action": {"type": "play", "start": 5150,
+                    "target": {"kind": "plex", "lib_id": 1, "rating_key": "102"}}},
+        {"title": "Januaries", "subtitle": "Shōgun · S1E5",
+         "poster_url": "/api/plex/image/1?path=/resume/shogun.jpg",
+         "progress": 0.5,
+         "action": {"type": "play", "start": 1800,
+                    "target": {"kind": "plex", "lib_id": 1, "rating_key": "205"}}},
+    ]},
+    {"id": "nowon", "title_key": "tvnow", "items": [
+        {"title": "Telediario La 1", "subtitle": "La 1 · 21:00",
+         "poster_url": "/api/darr/1/logo/5",
+         "action": {"type": "play", "target": {"kind": "darr", "src_id": 1, "channel_id": 10}}},
+        {"title": "Directo al grano", "subtitle": "La 1 · 17:50",
+         "poster_url": "http://127.0.0.1:8399/static/logo.png",
+         "action": {"type": "play", "target": {"kind": "plugin", "provider": "tve_live", "ref": "la1"}}},
+    ]},
+    {"id": "recent", "title_key": "recent", "items": [
+        {"title": "Un hijo", "subtitle": "2026",
+         "poster_url": "http://127.0.0.1:8399/static/trend.png",
+         "action": {"type": "play", "start": 0,
+                    "target": {"kind": "file", "src_id": 8, "path": "A Son (2026)/A Son (2026).mkv"}}},
+        {"title": "Kill Bill: Volumen 1", "subtitle": "2003",
+         "poster_url": "/api/plex/image/1?path=/library/585/thumb.jpg",
+         "action": {"type": "play", "start": 0,
+                    "target": {"kind": "darrvod", "src_id": 3, "ctype": "movie", "uuid": "abc"}}},
+    ]},
+    {"id": "trending", "title_key": "trending", "items": [
+        {"title": "Dune: Parte tres", "subtitle": "2026 · Movie",
+         "poster_url": "http://127.0.0.1:8399/static/trend.png",
+         "action": {"type": "search", "query": "dune"}},
+        {"title": "Vengadores: Doomsday", "subtitle": "2026 · Movie",
+         "poster_url": "",  # a row with no picture: words alone
+         "action": {"type": "search", "query": "dune"}},
+    ]},
+]}
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
@@ -70,6 +116,8 @@ class H(BaseHTTPRequestHandler):
                 body = pic
         if u.path == "/api/search":
             body = json.dumps(SEARCH).encode()
+        elif u.path == "/api/discover":
+            body = json.dumps(DISCOVER).encode()
         elif u.path == "/api/watch/resume":
             body = json.dumps(RESUME).encode()
         elif u.path == "/api/tv/channels":
