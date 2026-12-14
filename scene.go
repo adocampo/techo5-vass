@@ -10,28 +10,33 @@ import (
 	"github.com/adocampo/techo5-vass/internal/vass"
 )
 
-// The four lists the picker draws. What changes between them is the data and
+// The lists the picker draws. What changes between them is the data and
 // the two lines of each row, never the drawing: image left, words right, a
-// progress bar when there is a clock to run against.
+// progress bar when there is a clock to run against. The home is the odd
+// one: the same rows, but grouped under a heading per section.
 const (
 	modeSearch = "search"
 	modeTV     = "tv"
 	modeTVNow  = "tvnow"
 	modeCont   = "cont"
+	modeHome   = "home"
 )
 
 // words are the few strings the add-on draws, in the languages it knows;
 // every other screen reads English. The device says its language in hello.
 var words = map[string]map[string]string{
 	"en": {"searching": "Searching…", "tv": "TV", "tvnow": "Now on TV", "cont": "Continue watching",
+		"home": "Home", "recent": "Recently added", "trending": "Trending & new",
 		"cantstart": "That could not be started. Another row can still be tapped.",
 		"empty":    "The server found nothing to choose.",
 		"noserver": "vass is not set up on this device."},
 	"es": {"searching": "Buscando…", "tv": "TV", "tvnow": "Ahora en la tele", "cont": "Seguir viendo",
+		"home": "Inicio", "recent": "Últimos añadidos", "trending": "Tendencias y estrenos",
 		"cantstart": "Eso no ha podido empezar. Aún se puede tocar otra fila.",
 		"empty":    "El servidor no encontró nada para elegir.",
 		"noserver": "vass no está configurado en este dispositivo."},
 	"ca": {"searching": "Cercant…", "tv": "TV", "tvnow": "Ara a la tele", "cont": "Seguir veient",
+		"home": "Inici", "recent": "Últims afegits", "trending": "Tendències i estrenes",
 		"cantstart": "Allò no s'ha pogut començar. Encara es pot tocar una altra fila.",
 		"empty":    "El servidor no va trobar res per triar.",
 		"noserver": "vass no està configurat en aquest dispositiu."},
@@ -75,6 +80,53 @@ func plainScene(disp string) addonapi.Block {
 	return addonapi.Block{Type: addonapi.BlockColumn, Spacing: "small", Children: []addonapi.Block{
 		{Type: addonapi.BlockText, ID: "note", Text: disp, Size: "title", MaxLines: 3},
 	}}
+}
+
+// homeSectionCap is how many rows a section of the home may carry: the page
+// holds maxImages pictures and four sections of seven keep every one of
+// them inside the cap, so no poster the home promises is left unpainted.
+const homeSectionCap = 7
+
+// homeScene is the picker's home: one scrolling list, one section per
+// section of the answer, each heading wearing the add-on's own word for
+// its key. The rows are the same picture-and-words rows as every other
+// list — it is the tap that differs. A section the server withheld is not
+// here, and the scroll runs from one heading to the next.
+func homeScene(disp string, secs []vass.Section, lang string) addonapi.Block {
+	list := make([]addonapi.Section, 0, len(secs))
+	n := 0
+	for _, s := range secs {
+		rows := make([]addonapi.Block, 0, len(s.Items))
+		for _, it := range s.Items {
+			rows = append(rows, discRow(n, it))
+			n++
+		}
+		list = append(list, addonapi.Section{Heading: word(lang, s.TitleKey), Items: rows})
+	}
+	return addonapi.Block{Type: addonapi.BlockColumn, Spacing: "small", Children: []addonapi.Block{
+		{Type: addonapi.BlockText, ID: "note", Text: disp, Size: "title", MaxLines: 1},
+		{Type: addonapi.BlockList, Sections: list},
+	}}
+}
+
+// discRow dresses one home row: the poster by the name it will be put under
+// (its place stays empty until it is), the two lines the server wrote, and
+// the bar when the row carries how far it got.
+func discRow(i int, it vass.DiscItem) addonapi.Block {
+	lines := []addonapi.Block{
+		{Type: addonapi.BlockText, Text: it.Title, Bold: true, MaxLines: 1},
+		{Type: addonapi.BlockText, Text: it.Subtitle, Size: "small", MaxLines: 2},
+	}
+	if it.Progress != nil {
+		v := *it.Progress
+		lines = append(lines, addonapi.Block{Type: addonapi.BlockProgress, Value: &v})
+	}
+	row := addonapi.Block{Type: addonapi.BlockRow, ID: rowID(i), Spacing: "small",
+		Children: []addonapi.Block{{Type: addonapi.BlockColumn, Weight: 1, Spacing: "none", Children: lines}}}
+	if i < maxImages && it.Poster != "" {
+		row.Name = imgName(i)
+	}
+	return row
 }
 
 // maxImages is how many rows of a page carry a picture: the daemon allows
