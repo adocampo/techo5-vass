@@ -30,6 +30,10 @@
       }
     },
     {
+      "name": "home",
+      "args": {}
+    },
+    {
       "name": "set_config",
       "args": {
         "url": {"type": "string", "max": 200, "required": true},

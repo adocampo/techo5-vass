@@ -56,7 +56,8 @@ type picker struct {
 	disp  string // the header the current list wears
 	mode  string
 	items []vass.Item
-	imgs  []string // the images the current list put, dropped when it goes
+	disc  []vass.DiscItem // the home's rows, when the home is up
+	imgs  []string        // the images the current list put, dropped when it goes
 
 	awake string // the awake.hold handle, while a list is up
 	auto  *time.Timer
@@ -243,6 +244,9 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 		mode = modeCont
 		title, _ = ce.Args["title"].(string)
 		disp = word(p.lang, "cont")
+	case "home":
+		mode = modeHome
+		disp = word(p.lang, "home")
 	default:
 		if ce.Call != 0 {
 			p.c.ReplyCommand(ctx, ce.Call, false, "no such command")
@@ -255,7 +259,7 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 	gen := p.gen
 	old := p.imgs
 	p.imgs = nil
-	p.disp, p.mode, p.items = disp, mode, nil
+	p.disp, p.mode, p.items, p.disc = disp, mode, nil, nil
 	p.mu.Unlock()
 
 	if err := p.c.SetScene(ctx, addonapi.OnPage, searchingScene(disp, p.lang)); err != nil {
@@ -276,6 +280,10 @@ func (p *picker) command(ctx context.Context, ce addonapi.CommandEvent) {
 	go p.dropImages(old)
 	if ce.Call != 0 {
 		p.c.ReplyCommand(ctx, ce.Call, true, "the list is going up on the screen")
+	}
+	if mode == modeHome {
+		go p.discoverHome(gen)
+		return
 	}
 	go p.search(gen, mode, q, title)
 }
@@ -367,6 +375,100 @@ func (p *picker) search(gen int, mode, q, title string) {
 	log.Printf("%s: %d rows", mode, len(items))
 	p.auto.Reset(listTime) // the list gets its minute and a half from when it is up
 	go p.posters(gen, items)
+}
+
+// discoverHome asks the server for the home's sections and puts them up.
+// The one call is patient — the server caches and budgets every section
+// itself — and the page already says it is waiting, so the home is never
+// blank. A section that did not come is not painted; a call that did not
+// come at all leaves the quiet nothing, not a wall of error.
+func (p *picker) discoverHome(gen int) {
+	ctx := context.Background()
+	srv := p.server()
+	secs, err := srv.Discover(p.lang)
+	for i := range secs {
+		if len(secs[i].Items) > homeSectionCap {
+			secs[i].Items = secs[i].Items[:homeSectionCap] // the scene and the taps number rows alike
+		}
+	}
+	var flat []vass.DiscItem
+	for _, s := range secs {
+		flat = append(flat, s.Items...)
+	}
+
+	p.mu.Lock()
+	fresh := gen == p.gen
+	p.mu.Unlock()
+	if !fresh {
+		return // a newer list is up; this answer is about nobody's screen
+	}
+	switch {
+	case err != nil:
+		log.Printf("discover: %v", err)
+		p.setPage(ctx, gen, plainScene(word(p.lang, "empty")))
+		return
+	case len(secs) == 0:
+		p.setPage(ctx, gen, plainScene(word(p.lang, "empty")))
+		return
+	}
+
+	p.mu.Lock()
+	p.disc = flat
+	disp := p.disp
+	p.mu.Unlock()
+	if err := p.c.SetScene(ctx, addonapi.OnPage, homeScene(disp, secs, p.lang)); err != nil {
+		log.Printf("scene.set: %v", err)
+		p.setPage(ctx, gen, plainScene(err.Error()))
+		return
+	}
+	log.Printf("home: %d sections, %d rows", len(secs), len(flat))
+	p.auto.Reset(listTime) // the home gets its minute and a half from when it is up
+	go p.discPosters(gen, flat)
+}
+
+// discPosters fills the home's pictures in, section by section: the resume
+// row first, the trends last, because a trend's picture waits on a CDN
+// while a poster on the LAN is already there. Each one appears on its own
+// as it is put, and one that will not come leaves its row words alone —
+// the row never waits for its picture, and the home never waits for a row.
+func (p *picker) discPosters(gen int, items []vass.DiscItem) {
+	ctx := context.Background()
+	srv := p.server()
+	for i, it := range items {
+		if i >= maxImages || it.Poster == "" {
+			continue // the scene shows no picture past the cap; do not fetch one
+		}
+		b, err := srv.PosterURL(it.Poster)
+		if err != nil {
+			log.Printf("poster %d: %v", i, err)
+			continue
+		}
+		// A channel logo rides in the small square; a poster in the tall one.
+		box := posterBox
+		if strings.Contains(it.Poster, "/logo/") {
+			box = logoBox
+		}
+		b, err = pics.Fit(b, box[0], box[1])
+		if err != nil {
+			log.Printf("poster %d: %v", i, err)
+			continue
+		}
+		p.mu.Lock()
+		fresh := gen == p.gen
+		p.mu.Unlock()
+		if !fresh {
+			return
+		}
+		if _, err := p.c.PutImage(ctx, imgName(i), b); err != nil {
+			log.Printf("image.put %d: %v", i, err)
+			continue
+		}
+		p.mu.Lock()
+		if gen == p.gen {
+			p.imgs = append(p.imgs, imgName(i))
+		}
+		p.mu.Unlock()
+	}
 }
 
 // setPage replaces the page with a plain one, if this list is still the one.
@@ -465,24 +567,49 @@ func (p *picker) screenEvent(ctx context.Context, se addonapi.ScreenEvent) {
 	}
 }
 
-// tap is a finger on row i: the target goes back to the server, which plays
-// it through the ordinary video path; the list goes away with the video
-// taking the screen. A server that says no leaves the list up with a note, so
-// another row can still be chosen.
+// tap is a finger on row i. On a list the target goes back to the server,
+// which plays it through the ordinary video path; on the home the row
+// carries its own action — play it, or search its title through the
+// ordinary flow. Either way the list goes away with the video taking the
+// screen. A server that says no leaves the list up with a note, so another
+// row can still be chosen.
 func (p *picker) tap(i int) {
 	ctx := context.Background()
 	p.mu.Lock()
-	if i < 0 || i >= len(p.items) {
-		p.mu.Unlock()
-		return
+	home := p.mode == modeHome
+	var (
+		a     vass.Action
+		t     vass.PlayTarget
+		start int
+	)
+	if home {
+		if i < 0 || i >= len(p.disc) {
+			p.mu.Unlock()
+			return
+		}
+		a = p.disc[i].Action
+	} else {
+		if i < 0 || i >= len(p.items) {
+			p.mu.Unlock()
+			return
+		}
+		t, start = p.items[i].Target(), p.items[i].Start
 	}
-	t := p.items[i].Target()
-	start := p.items[i].Start
 	srv := p.srv
 	gen := p.gen
 	p.mu.Unlock()
 
-	err := srv.Play(t, start)
+	if home && a.Type == "search" {
+		p.startSearch(a.Query)
+		return
+	}
+
+	var err error
+	if home {
+		err = srv.PlayRaw(a.Target, a.Start)
+	} else {
+		err = srv.Play(t, start)
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -499,6 +626,28 @@ func (p *picker) tap(i int) {
 		return
 	}
 	p.putAwayLocked(ctx)
+}
+
+// startSearch is a home tap turning into the ordinary search flow: the page
+// says it is searching, the results replace the home, and from there the
+// picker plays a result the way it always has.
+func (p *picker) startSearch(q string) {
+	ctx := context.Background()
+	p.mu.Lock()
+	p.gen++
+	gen := p.gen
+	old := p.imgs
+	p.imgs = nil
+	p.disp, p.mode, p.items, p.disc = q, modeSearch, nil, nil
+	p.mu.Unlock()
+
+	if err := p.c.SetScene(ctx, addonapi.OnPage, searchingScene(q, p.lang)); err != nil {
+		log.Printf("scene.set: %v", err)
+		return
+	}
+	p.auto.Reset(listTime)
+	go p.dropImages(old)
+	go p.search(gen, modeSearch, q, "")
 }
 
 // putAway closes the page and lets the screen dim again.
