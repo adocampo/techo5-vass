@@ -30,11 +30,14 @@ jobs:
               -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
               -o dist/techo5-vass-$arch .
           done
-          (cd dist && sha256sum techo5-vass-* > SHA256SUMS)
+          cp addon.json dist/addon.json
+          (cd dist && sha256sum techo5-vass-* addon.json > SHA256SUMS)
       - name: attest the build
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/techo5-vass-*
+          subject-path: |
+            dist/techo5-vass-*
+            dist/addon.json
       - name: publish the release
         uses: softprops/action-gh-release@v2
         with:
@@ -42,4 +45,4 @@ jobs:
             dist/techo5-vass-arm
             dist/techo5-vass-arm64
             dist/SHA256SUMS
-            addon.json
+            dist/addon.json
