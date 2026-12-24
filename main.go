@@ -308,6 +308,18 @@ func (p *picker) setConfig(ctx context.Context, ce addonapi.CommandEvent) {
 		}
 		return
 	}
+	p.mu.Lock()
+	same := s == p.prov
+	p.mu.Unlock()
+	if same {
+		// vass retries hourly while a device stays unknown to it; a push
+		// that changes nothing answers the same yes without rewriting the
+		// flash for it.
+		if ce.Call != 0 {
+			p.c.ReplyCommand(ctx, ce.Call, true, "saved: this device now knows its vass")
+		}
+		return
+	}
 	if err := saveProvisioned(s); err != nil {
 		log.Printf("set_config: %v", err)
 		if ce.Call != 0 {
