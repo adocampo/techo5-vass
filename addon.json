@@ -1,6 +1,6 @@
 {
   "id": "techo5-vass",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "command": ["techo5-vass"],
   "ports": [],
   "root": false,
