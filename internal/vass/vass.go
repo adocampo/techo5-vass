@@ -75,6 +75,12 @@ type rawItem struct {
 	Index           int             `json:"index"`
 	ParentIndex     int             `json:"parentIndex"`
 
+	// A result the server already knows how to play (a Dispatcharr copy, a
+	// plugin catalog item) carries its /api/play target ready: the row just
+	// replays it, so the picker never has to learn a new kind per provider.
+	Target        json.RawMessage `json:"target"`
+	ProviderTitle string          `json:"provider_title"`
+
 	// The channel fields are for the TV list: a channel is played by its
 	// source and its id there, not by a ratingKey.
 	Number    int `json:"number"`
@@ -116,6 +122,12 @@ type Item struct {
 	// Thumb is the poster's path on the server, empty for a result with no
 	// picture.
 	Thumb string
+
+	// Raw is a play target that arrived ready from the server (a plugin
+	// catalog item, a Dispatcharr copy): the tap replays it as-is. Provider
+	// dresses the row's second line with where the thing can be watched.
+	Raw      json.RawMessage
+	Provider string
 }
 
 // PlayTarget is what a tap sends back: the server's kind of provider, the
@@ -138,9 +150,10 @@ func (it Item) Target() PlayTarget {
 }
 
 // Search asks the server for q and returns what can be played, in the order
-// it answers.
+// it answers. plugins=1 pulls in the plugin catalogs too (Movistar, RTVE…):
+// their rows arrive with the play target ready, like the home rows do.
 func (s Server) Search(q string) ([]Item, error) {
-	u := s.URL + "/api/search?q=" + url.QueryEscape(q)
+	u := s.URL + "/api/search?q=" + url.QueryEscape(q) + "&plugins=1"
 	body, err := s.fetch(u, SearchWait, "search")
 	if err != nil {
 		return nil, err
@@ -154,19 +167,24 @@ func (s Server) Search(q string) ([]Item, error) {
 	var out []Item
 	seen := map[string]bool{}
 	for _, r := range reply.Items {
-		if r.RatingKey == "" || r.LibraryID == 0 || r.Title == "" {
+		ready := len(r.Target) > 0 && string(r.Target) != "null"
+		if r.Title == "" || (r.RatingKey == "" || r.LibraryID == 0) && !ready {
 			continue // the server found it but cannot play it: an airing, a placeholder
 		}
-		if seen[r.RatingKey] {
+		key := r.RatingKey
+		if ready && key == "" {
+			key = string(r.Target) // a catalog item dedups by its own target
+		}
+		if seen[key] {
 			// The same thing in two libraries of one server is not two
 			// choices: the first answer is the one the server ranked higher.
 			continue
 		}
-		seen[r.RatingKey] = true
+		seen[key] = true
 		out = append(out, Item{
 			Kind: r.Kind, Title: r.Title, Year: YearText(r.Year), Show: r.GrandparentTtle,
 			Season: r.ParentIndex, Episode: r.Index, LibraryID: r.LibraryID, RatingKey: r.RatingKey,
-			Thumb: r.Thumb,
+			Thumb: r.Thumb, Raw: r.Target, Provider: r.ProviderTitle,
 		})
 	}
 	return out, nil

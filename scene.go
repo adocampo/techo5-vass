@@ -212,6 +212,9 @@ func detailLine(it vass.Item, mode string) string {
 		if it.Show != "" && it.Season > 0 && it.Episode > 0 {
 			return fmt.Sprintf("%s · S%02dE%02d", it.Show, it.Season, it.Episode)
 		}
+		if it.Provider != "" {
+			return it.Provider // where it can be watched: «Movistar Plus+ · Movies»
+		}
 		return it.Year
 	}
 }

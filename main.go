@@ -592,6 +592,7 @@ func (p *picker) tap(i int) {
 	var (
 		a     vass.Action
 		t     vass.PlayTarget
+		raw   json.RawMessage
 		start int
 	)
 	if home {
@@ -605,7 +606,7 @@ func (p *picker) tap(i int) {
 			p.mu.Unlock()
 			return
 		}
-		t, start = p.items[i].Target(), p.items[i].Start
+		t, start, raw = p.items[i].Target(), p.items[i].Start, p.items[i].Raw
 	}
 	srv := p.srv
 	gen := p.gen
@@ -619,6 +620,8 @@ func (p *picker) tap(i int) {
 	var err error
 	if home {
 		err = srv.PlayRaw(a.Target, a.Start)
+	} else if len(raw) > 0 {
+		err = srv.PlayRaw(raw, start) // the server shaped this target; replay it
 	} else {
 		err = srv.Play(t, start)
 	}
